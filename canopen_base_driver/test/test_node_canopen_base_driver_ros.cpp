@@ -14,6 +14,7 @@
 
 #include <rclcpp/executors.hpp>
 #include <thread>
+#include <atomic>
 #include "canopen_base_driver/node_interfaces/node_canopen_base_driver.hpp"
 #include "gtest/gtest.h"
 
@@ -24,7 +25,13 @@ TEST(NodeCanopenBaseDriver, test_good_sequence_advanced)
   auto interface = std::make_unique<ros2_canopen::node_interfaces::NodeCanopenBaseDriver<rclcpp::Node>>(node.get());
   auto exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
   exec->add_node(node->get_node_base_interface());
-  std::thread spinner = std::thread([exec] { exec->spin(); });
+  std::atomic<bool> spinning{true};
+  std::thread spinner([exec, &spinning] {
+    while (spinning.load()) {
+      exec->spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
 
   auto iface = static_cast<ros2_canopen::node_interfaces::NodeCanopenDriverInterface *>(interface.get());
 
@@ -45,10 +52,9 @@ TEST(NodeCanopenBaseDriver, test_good_sequence_advanced)
   // Can't activate as master cannot be set.
   EXPECT_ANY_THROW(iface->activate());
   iface->shutdown();
-  // Context shutdown is persistent even if the spinner has not entered spin
-  // yet; cancel alone can race the executor's initial spinning flag reset.
-  rclcpp::shutdown();
-  exec->cancel();
+  // Join before closing the context: a late-starting executor must never
+  // create its guard condition after rclcpp::shutdown().
+  spinning.store(false);
   if (spinner.joinable())
   {
     spinner.join();
@@ -57,6 +63,7 @@ TEST(NodeCanopenBaseDriver, test_good_sequence_advanced)
   interface.reset();
   node.reset();
   exec.reset();
+  rclcpp::shutdown();
 }
 
 TEST(NodeCanopenBasicLifecycleMaster, test_good_sequence_advanced)
@@ -66,7 +73,13 @@ TEST(NodeCanopenBasicLifecycleMaster, test_good_sequence_advanced)
   auto interface = std::make_unique<ros2_canopen::node_interfaces::NodeCanopenBaseDriver<rclcpp_lifecycle::LifecycleNode>>(node.get());
   auto exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
   exec->add_node(node->get_node_base_interface());
-  std::thread spinner = std::thread([exec] { exec->spin(); });
+  std::atomic<bool> spinning{true};
+  std::thread spinner([exec, &spinning] {
+    while (spinning.load()) {
+      exec->spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
 
   auto iface = static_cast<ros2_canopen::node_interfaces::NodeCanopenDriverInterface *>(interface.get());
 
@@ -87,8 +100,7 @@ TEST(NodeCanopenBasicLifecycleMaster, test_good_sequence_advanced)
   // Can't activate as master cannot be set.
   EXPECT_ANY_THROW(iface->activate());
   iface->shutdown();
-  rclcpp::shutdown();
-  exec->cancel();
+  spinning.store(false);
   if (spinner.joinable())
   {
     spinner.join();
@@ -97,4 +109,5 @@ TEST(NodeCanopenBasicLifecycleMaster, test_good_sequence_advanced)
   interface.reset();
   node.reset();
   exec.reset();
+  rclcpp::shutdown();
 }

@@ -365,10 +365,7 @@ hardware_interface::return_type RobotSystem::write(
     for (auto & data : robot_motor_data_) {
       if (!safety_->permits(data.session.group, data.session.epoch)) {
         data.clear_commands();
-        const auto state = safety_->group(data.session.group).state;
-        if ((state != robot_safety::Domain::State::Armed && !data.session.permission_lost) ||
-            (data.session.prepared->load() && (safety_->globallyInhibited() ||
-             (state != robot_safety::Domain::State::Armed && data.session.prepared_epoch->load() != safety_->epoch(data.session.group)))))
+        if (robot_safety::preparationRevoked(*safety_, data.session))
           stopGroup(data.session.group);
         continue;
       }
