@@ -33,6 +33,7 @@
 #include "canopen_402_driver/command_session.hpp"
 #include "canopen_402_driver/ip_target.hpp"
 #include "canopen_402_driver/mode_forward_helper.hpp"
+#include "canopen_402_driver/mode_support.hpp"
 #include "canopen_402_driver/profiled_position_mode.hpp"
 #include "canopen_base_driver/diagnostic_collector.hpp"
 #include "canopen_base_driver/lely_driver_bridge.hpp"
@@ -82,7 +83,8 @@ class Motor402 : public MotorBase
 public:
   Motor402(
     std::shared_ptr<LelyDriverBridge> driver, ros2_canopen::State402::InternalState switching_state,
-    int homing_timeout_seconds, bool ip_target_mirror = false, bool perform_homing_on_init = true)
+    int homing_timeout_seconds, bool ip_target_mirror = false, bool perform_homing_on_init = true,
+    uint32_t zero_mode_support_mask = 0)
   : MotorBase(),
     switching_state_(switching_state),
     monitor_mode_(true),
@@ -92,6 +94,7 @@ public:
     this->driver = driver;
     ip_target_mirror_ = ip_target_mirror;
     perform_homing_on_init_ = perform_homing_on_init;
+    zero_mode_support_mask_ = zero_mode_support_mask;
   }
 
   virtual bool setTarget(double val);
@@ -183,7 +186,7 @@ public:
    *
    * This function will register an operation mode for the drive.
    * It will check if the mode is supported by the drive by reading
-   * 0x6508 object.
+   * 0x6502 object (with an explicitly verified zero-mask firmware compatibility profile).
    *
    * @tparam T
    * @tparam Args
@@ -238,6 +241,7 @@ public:
   }
 
 private:
+  uint32_t zero_mode_support_mask_{0};
   virtual bool isModeSupportedByDevice(uint16_t mode);
   void registerMode(uint16_t id, const ModeSharedPtr & m);
 

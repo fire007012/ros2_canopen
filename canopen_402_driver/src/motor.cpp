@@ -62,13 +62,19 @@ bool Motor402::enterModeAndWait(uint16_t mode)
     wait_for_halt = halt_pending_;
   }
   // A restart must not cancel a Quick Stop request before its feedback arrives.
-  if (wait_for_halt && !switchState(State402::Quick_Stop_Active)) return false;
+  if (wait_for_halt)
+  {
+    auto state = state_handler_.getState();
+    const auto deadline = std::chrono::steady_clock::now() + state_switch_timeout_;
+    while (!State402::isStopState(state))
+      if (!state_handler_.waitForNewState(deadline, state)) return false;
+  }
   {
     std::scoped_lock lock(mode_mutex_);
     if (command_session_.epoch() != epoch) return false;
     halt_pending_ = false;
   }
-  const auto health_before = driver ? driver->motion_health.snapshot() : MotionHealth::Snapshot{true, 0, "test"};
+  const auto health_before = driver ? driver->motion_health.snapshot() : MotionHealth::Snapshot{false, 0, "no driver"};
   if (!health_before.ready) return false;
   const bool okay = mode != MotorBase::Homing && mode != MotorBase::No_Mode && switchMode(mode);
   std::scoped_lock lock(mode_mutex_);
@@ -94,7 +100,7 @@ bool Motor402::isModeSupportedByDevice(uint16_t mode)
   if (mode == 0 || mode > 32) return false;
   const uint32_t supported_modes =
     driver->universal_get_value<uint32_t>(supported_drive_modes_index, 0x0);
-  return (supported_modes & (uint32_t{1} << (mode - 1))) != 0;
+  return drive_mode_supported(mode, supported_modes, zero_mode_support_mask_);
 }
 void Motor402::registerMode(uint16_t id, const ModeSharedPtr & m)
 {
@@ -214,6 +220,9 @@ bool Motor402::switchState(const State402::InternalState & target)
   target_state_ = target;
   while (state != target_state_)
   {
+    // Disable/shutdown must not turn a concurrent fault into a fault-reset request.
+    if (target == State402::Switch_On_Disabled &&
+        (state == State402::Fault || state == State402::Fault_Reaction_Active)) return false;
     std::unique_lock lock(cw_mutex_);
     State402::InternalState next = State402::Unknown;
     bool success = Command402::setTransition(control_word_, state, target_state_, &next);
@@ -250,7 +259,7 @@ bool Motor402::readState()
   state_handler_.read(sw);
 
   std::unique_lock lock(mode_mutex_);
-  if (state_handler_.getState() == State402::Quick_Stop_Active) halt_pending_ = false;
+  if (State402::isStopState(state_handler_.getState())) halt_pending_ = false;
   uint16_t new_mode;
   new_mode = driver->universal_get_value<int8_t>(op_mode_display_index, 0x0);
   // RCLCPP_INFO(rclcpp::get_logger("canopen_402_driver"), "Mode %hhi",new_mode);
@@ -549,7 +558,11 @@ bool Motor402::handleDisable()
     return false;
   }
   RCLCPP_INFO(rclcpp::get_logger("canopen_402_driver"), "Disable");
-  if (!switchState(State402::Switched_On))
+  // The drive may finish Quick Stop while this call is waiting. Target voltage
+  // off from either state, rather than requesting Switched On after it stopped.
+  const auto state = state_handler_.getState();
+  if (state == State402::Fault || state == State402::Fault_Reaction_Active) return false;
+  if (!switchState(State402::Switch_On_Disabled))
   {
     std::cout << "Could not disable motor" << std::endl;
     return false;

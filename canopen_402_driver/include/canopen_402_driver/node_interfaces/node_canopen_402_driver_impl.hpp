@@ -392,14 +392,37 @@ void NodeCanopen402Driver<rclcpp::Node>::configure(bool called_from_base)
 template <class NODETYPE>
 void NodeCanopen402Driver<NODETYPE>::activate(bool called_from_base)
 {
+  const bool trajectory_enabled = this->config_["enable_position_trajectory"] &&
+      this->config_["enable_position_trajectory"].template as<bool>();
+  if (trajectory_enabled)
+  {
+    if (managed_by_ros2_control_)
+      throw std::invalid_argument("standalone trajectories cannot own a ros2_control managed motor");
+    trajectory_max_velocity_ = this->config_["trajectory_max_velocity"].template as<double>();
+    trajectory_max_acceleration_ = this->config_["trajectory_max_acceleration"].template as<double>();
+    if (!std::isfinite(trajectory_max_velocity_) || trajectory_max_velocity_ <= 0 ||
+        !std::isfinite(trajectory_max_acceleration_) || trajectory_max_acceleration_ <= 0)
+      throw std::invalid_argument("positive finite trajectory velocity/acceleration limits required");
+  }
   NodeCanopenProxyDriver<NODETYPE>::activate(false);
   motor_->registerDefaultModes();
   motor_->set_diagnostic_status_msgs(this->diagnostic_collector_, this->diagnostic_enabled_);
+  if (trajectory_enabled)
+  {
+    trajectory_service_ = this->node_->template create_service<canopen_interfaces::srv::COPositionTrajectory>(
+      "~/position_trajectory",
+      std::bind(&NodeCanopen402Driver<NODETYPE>::handle_position_trajectory, this, _1, _2));
+  }
 }
 
 template <class NODETYPE>
 void NodeCanopen402Driver<NODETYPE>::deactivate(bool called_from_base)
 {
+  {
+    std::scoped_lock<std::recursive_mutex> lock(this->poll_mutex_);
+    position_trajectory_.clear();
+    trajectory_service_.reset();
+  }
   if (motor_) motor_->handleHalt();
   NodeCanopenProxyDriver<NODETYPE>::deactivate(false);
   if (timer_) timer_->cancel();
@@ -413,9 +436,19 @@ void NodeCanopen402Driver<NODETYPE>::poll_timer_callback()
   NodeCanopenProxyDriver<NODETYPE>::poll_timer_callback();
   try {
     motor_->handleRead();
+    if (position_trajectory_.active())
+    {
+      const auto epoch = motor_->commandEpoch();
+      const auto planned = position_trajectory_.sample(epoch,
+        motor_->commandReady() && motor_->getMode() == MotorBase::Cyclic_Synchronous_Position,
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+      if (planned && !motor_->setTarget(*planned * scale_pos_to_dev_ + offset_pos_to_dev_, epoch))
+        throw std::runtime_error("trajectory command session lost");
+    }
     motor_->handleWrite();
     publish();
   } catch (const std::exception & e) {
+    position_trajectory_.clear();
     motor_->handleHalt();
     RCLCPP_ERROR(this->node_->get_logger(), "CANopen poll failed: %s", e.what());
   }
@@ -442,10 +475,33 @@ void NodeCanopen402Driver<NODETYPE>::add_to_master()
     this->config_["motion_safety"] ? this->config_["motion_safety"].template as<bool>() : false,
     std::chrono::milliseconds(this->config_["feedback_timeout_ms"] ?
       this->config_["feedback_timeout_ms"].template as<int>() : 100));
+  uint32_t zero_mode_support_mask = 0;
+  if (this->config_["enable_eyou_zero_mode_support_fallback"] &&
+      this->config_["enable_eyou_zero_mode_support_fallback"].template as<bool>() &&
+      this->lely_driver_->template universal_get_value<uint32_t>(0x6502, 0) == 0)
+  {
+    // Read the real device, never EDS defaults. Any SDO failure rejects activation.
+    const auto device_type = this->lely_driver_->template universal_get_value<uint32_t>(0x1000, 0);
+    const auto vendor = this->lely_driver_->template universal_get_value<uint32_t>(0x1018, 1);
+    const auto product = this->lely_driver_->template universal_get_value<uint32_t>(0x1018, 2);
+    const auto revision = this->lely_driver_->template universal_get_value<uint32_t>(0x1018, 3);
+    auto firmware = this->lely_driver_->async_sdo_read_text(0x100A, 0);
+    if (firmware.wait_for(std::chrono::milliseconds(this->sdo_timeout_ms_)) != std::future_status::ready)
+      throw std::runtime_error("Eyou mode compatibility firmware read timed out");
+    zero_mode_support_mask = eyou_zero_mode_support_mask(
+      device_type, vendor, product, revision, firmware.get());
+    if (zero_mode_support_mask)
+      RCLCPP_WARN(this->node_->get_logger(),
+        "Verified PH14 V133-0262 zero 0x6502 compatibility: try modes 7/8/9; actual mode feedback remains required.");
+    else
+      RCLCPP_WARN(this->node_->get_logger(),
+        "Zero 0x6502 device identity/firmware does not match PH14 compatibility profile; modes remain unsupported.");
+  }
   motor_ =
     std::make_shared<Motor402>(this->lely_driver_, switching_state_, homing_timeout_seconds_,
       this->config_["ip_target_mirror"] ? this->config_["ip_target_mirror"].template as<bool>() : false,
-      this->config_["perform_homing_on_init"] ? this->config_["perform_homing_on_init"].template as<bool>() : true);
+      this->config_["perform_homing_on_init"] ? this->config_["perform_homing_on_init"].template as<bool>() : true,
+      zero_mode_support_mask);
 }
 
 template <class NODETYPE>
@@ -549,6 +605,8 @@ void NodeCanopen402Driver<NODETYPE>::handle_set_target(
   canopen_interfaces::srv::COTargetDouble::Response::SharedPtr response)
 {
   if (managed_by_ros2_control_) { response->success = false; return; }
+  std::scoped_lock<std::recursive_mutex> lock(this->poll_mutex_);
+  if (position_trajectory_.active()) { response->success = false; return; }
   if (this->activated_.load())
   {
     auto mode = motor_->getMode();
@@ -572,6 +630,49 @@ void NodeCanopen402Driver<NODETYPE>::handle_set_target(
 
     response->success = motor_->setTarget(target);
   }
+}
+
+template <class NODETYPE>
+void NodeCanopen402Driver<NODETYPE>::handle_position_trajectory(
+  const canopen_interfaces::srv::COPositionTrajectory::Request::SharedPtr request,
+  canopen_interfaces::srv::COPositionTrajectory::Response::SharedPtr response)
+{
+  std::scoped_lock<std::recursive_mutex> lock(this->poll_mutex_);
+  response->success = false;
+  if (managed_by_ros2_control_ || !this->activated_.load() || !motor_ ||
+      !motor_->commandReady() || motor_->getMode() != MotorBase::Cyclic_Synchronous_Position)
+  {
+    response->message = "requires healthy standalone CSP command session";
+    return;
+  }
+  response->epoch = motor_->commandEpoch();
+  if (request->positions.empty() && request->times_from_start.empty())
+  {
+    response->success = true;
+    response->message = "current session epoch; no motion requested";
+    return;
+  }
+  try
+  {
+    if (request->epoch != response->epoch)
+      throw std::invalid_argument("stale command session epoch");
+    if (std::abs(get_speed()) > .01)
+      throw std::invalid_argument("trajectory requires stationary motor");
+    // Validate converted knots before accepting: no silent int32 clamping.
+    for (const double p : request->positions)
+    {
+      const double raw = p * scale_pos_to_dev_ + offset_pos_to_dev_;
+      if (!std::isfinite(raw) || raw < std::numeric_limits<int32_t>::min() ||
+          raw > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("position outside device int32 range");
+    }
+    position_trajectory_.start(request->positions, request->times_from_start,
+      get_position(), trajectory_max_velocity_, trajectory_max_acceleration_, response->epoch,
+      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    response->success = true;
+    response->message = "accepted; execution occurs in the motor writer";
+  }
+  catch (const std::exception & e) { response->message = e.what(); }
 }
 
 template <class NODETYPE>

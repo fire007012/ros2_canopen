@@ -40,12 +40,26 @@ public:
     std::lock_guard<std::mutex> lock(mutex_); emergency_=code;
     if (code) trip("EMCY " + std::to_string(code));
   }
-  void feedback(uint16_t index, Clock::time_point now=Clock::now()) {
-    std::lock_guard<std::mutex> lock(mutex_); expire(now);
+  void feedback(uint16_t index) {
+    std::lock_guard<std::mutex> lock(mutex_); feedbackLocked(index, Clock::now());
+  }
+  void feedback(uint16_t index, Clock::time_point now) {
+    std::lock_guard<std::mutex> lock(mutex_); feedbackLocked(index, now);
+  }
+  Snapshot snapshot() {
+    // Capture time after locking: another thread may update a stamp while this
+    // call waits. An earlier default-argument time would look like clock rollback.
+    std::lock_guard<std::mutex> lock(mutex_); return snapshotLocked(Clock::now());
+  }
+  Snapshot snapshot(Clock::time_point now) {
+    std::lock_guard<std::mutex> lock(mutex_); return snapshotLocked(now);
+  }
+private:
+  void feedbackLocked(uint16_t index, Clock::time_point now) {
+    expire(now);
     auto it=channels_.find(index); if(it!=channels_.end())it->second.stamp=now;
   }
-  Snapshot snapshot(Clock::time_point now=Clock::now()) {
-    std::lock_guard<std::mutex> lock(mutex_);
+  Snapshot snapshotLocked(Clock::time_point now) {
     if (!enabled_) return {true,epoch_,"disabled",false,emergency_};
     expire(now); bool fresh=true, warning=false;
     for (auto & entry:channels_) {

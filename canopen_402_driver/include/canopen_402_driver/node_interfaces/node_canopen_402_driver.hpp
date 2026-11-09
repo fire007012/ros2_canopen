@@ -22,6 +22,8 @@
 #include "canopen_402_driver/motor.hpp"
 #include "canopen_base_driver/lely_driver_bridge.hpp"
 #include "canopen_interfaces/srv/co_target_double.hpp"
+#include "canopen_interfaces/srv/co_position_trajectory.hpp"
+#include "canopen_402_driver/position_trajectory.hpp"
 #include "canopen_proxy_driver/node_interfaces/node_canopen_proxy_driver.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 
@@ -40,6 +42,12 @@ class NodeCanopen402Driver : public NodeCanopenProxyDriver<NODETYPE>
 
 protected:
   bool managed_by_ros2_control_ = false;
+  PositionTrajectory position_trajectory_;
+  double trajectory_max_velocity_ = 0, trajectory_max_acceleration_ = 0;
+  rclcpp::Service<canopen_interfaces::srv::COPositionTrajectory>::SharedPtr trajectory_service_;
+  void handle_position_trajectory(
+    const canopen_interfaces::srv::COPositionTrajectory::Request::SharedPtr request,
+    canopen_interfaces::srv::COPositionTrajectory::Response::SharedPtr response);
   std::shared_ptr<Motor402> motor_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr handle_init_service;

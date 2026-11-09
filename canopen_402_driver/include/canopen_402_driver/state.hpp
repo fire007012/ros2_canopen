@@ -60,6 +60,11 @@ public:
     Fault = 8,
   };
   InternalState getState();
+  // Quick Stop option 1 may complete directly at Switch On Disabled.
+  static bool isStopState(InternalState state)
+  {
+    return state == Quick_Stop_Active || state == Switch_On_Disabled;
+  }
   InternalState read(uint16_t sw);
   bool waitForNewState(
     const std::chrono::steady_clock::time_point & abstime, InternalState & state);

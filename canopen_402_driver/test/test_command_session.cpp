@@ -63,6 +63,35 @@ TEST(MotorSession, HaltAndRejectedModeRevokeEpochWithoutOpeningCommands)
   EXPECT_FALSE(motor.enterModeAndWait(33));  // Invalid mode cannot reach OD access or bit shift.
 }
 
+TEST(MotorSession, CompatibilityMaskDoesNotGrantMotionWithoutFeedback)
+{
+  ros2_canopen::Motor402 motor(nullptr, ros2_canopen::State402::Switched_On, 10,
+    false, false, 0x1C0);
+  EXPECT_FALSE(motor.commandReady());
+  EXPECT_FALSE(motor.setTarget(1));
+  EXPECT_FALSE(motor.enterModeAndWait(9));
+  EXPECT_FALSE(motor.commandReady());
+  EXPECT_FALSE(motor.setTarget(1));
+}
+
+TEST(MotorSession, QuickStopCompletionAndDisableNeverReenableStoppedDrive)
+{
+  using S = ros2_canopen::State402;
+  EXPECT_TRUE(S::isStopState(S::Quick_Stop_Active));
+  EXPECT_TRUE(S::isStopState(S::Switch_On_Disabled));
+  for (auto state : {S::Unknown, S::Not_Ready_To_Switch_On, S::Ready_To_Switch_On,
+       S::Switched_On, S::Operation_Enable, S::Fault_Reaction_Active, S::Fault})
+    EXPECT_FALSE(S::isStopState(state));
+  for (auto state : {S::Operation_Enable, S::Switched_On, S::Ready_To_Switch_On,
+       S::Quick_Stop_Active, S::Switch_On_Disabled}) {
+    uint16_t word = 0x000F;
+    EXPECT_TRUE(ros2_canopen::Command402::setTransition(word, state, S::Switch_On_Disabled, nullptr));
+    if (state != S::Switch_On_Disabled) {
+      EXPECT_EQ(word & (1 << ros2_canopen::Command402::CW_Enable_Voltage), 0);
+    }
+  }
+}
+
 #include "canopen_402_driver/ip_target.hpp"
 TEST(IpTarget, MirrorsIdenticalSignedTargetAndFailsBeforeRelease)
 {
@@ -78,6 +107,26 @@ TEST(IpTarget, MirrorsIdenticalSignedTargetAndFailsBeforeRelease)
   }), std::runtime_error);
 }
 #include "canopen_base_driver/motion_health.hpp"
+TEST(CommunicationFaults, ConcurrentFeedbackAndSnapshotsDoNotInventClockRollback)
+{
+  ros2_canopen::MotionHealth health;
+  health.configure(true, std::chrono::seconds(10));
+  health.nmt(true);
+  for (auto index : {0x6041, 0x6061, 0x6064, 0x606C}) health.feedback(index);
+  const auto initial = health.snapshot();
+  ASSERT_TRUE(initial.ready);
+  std::atomic<bool> done{false};
+  std::thread feedback([&] {
+    while (!done.load())
+      for (auto index : {0x6041, 0x6061, 0x6064, 0x606C}) health.feedback(index);
+  });
+  for (int i = 0; i < 100000; ++i) health.snapshot();
+  done = true;
+  feedback.join();
+  const auto final = health.snapshot();
+  EXPECT_TRUE(final.ready);
+  EXPECT_EQ(final.epoch, initial.epoch);
+}
 TEST(CommunicationFaults, RecoveryNeverRevalidatesOldTransportEpoch)
 {
   using H = ros2_canopen::MotionHealth;
