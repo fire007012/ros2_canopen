@@ -195,6 +195,7 @@ hardware_interface::CallbackReturn RobotSystem::on_configure(
     executor_->add_node(runtime_node_);
   }
   if (grouped_) startBackendServices();
+  startStopWorker();
   return CallbackReturn::SUCCESS;
 }
 hardware_interface::CallbackReturn RobotSystem::on_activate(
@@ -414,56 +415,72 @@ hardware_interface::return_type RobotSystem::perform_command_mode_switch(
   const std::vector<std::string> & start_interfaces,
   const std::vector<std::string> & stop_interfaces)
 {
-  // register interfaces to start per device
-  for (auto interface : start_interfaces)
-  {
-    auto it = std::find_if(
-      robot_motor_data_.begin(), robot_motor_data_.end(),
-      [interface](Cia402Data & data)
-      {
-        return std::find(data.interfaces.begin(), data.interfaces.end(), interface) !=
-               data.interfaces.end();
-      });
-    if (it != robot_motor_data_.end())
-    {
-      it->interfaces_to_start.push_back(
-        interface);
+  const std::size_t n = robot_motor_data_.size();
+  std::vector<std::vector<std::string>> pending_start(n), pending_stop(n);
+  for (const auto & interface : start_interfaces) {
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto & ifaces = robot_motor_data_[i].interfaces;
+      if (std::find(ifaces.begin(), ifaces.end(), interface) != ifaces.end()) {
+        pending_start[i].push_back(interface);
+        break;
+      }
+    }
+  }
+  for (const auto & interface : stop_interfaces) {
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto & ifaces = robot_motor_data_[i].interfaces;
+      if (std::find(ifaces.begin(), ifaces.end(), interface) != ifaces.end()) {
+        pending_stop[i].push_back(interface);
+        break;
+      }
     }
   }
 
-  // register interfaces to stop per device
-  for (auto interface : stop_interfaces)
-  {
-    auto it = std::find_if(
-      robot_motor_data_.begin(), robot_motor_data_.end(),
-      [interface](Cia402Data & data)
-      {
-        return std::find(data.interfaces.begin(), data.interfaces.end(), interface) !=
-               data.interfaces.end();
-      });
-    if (it != robot_motor_data_.end())
-    {
-      it->interfaces_to_stop.push_back(
-        interface);
+  // Phase 1: pre-validate every axis before mutating any session, mode, or stop state.
+  for (std::size_t i = 0; i < n; ++i) {
+    auto & data = robot_motor_data_[i];
+    if (pending_start[i].size() > 1) return hardware_interface::return_type::ERROR;
+    for (const auto & name : pending_start[i])
+      if (data.command_interface_to_operation_mode.count(name) == 0) return hardware_interface::return_type::ERROR;
+    for (const auto & name : pending_stop[i])
+      if (data.command_interface_to_operation_mode.count(name) == 0) return hardware_interface::return_type::ERROR;
+    const bool stopping = !data.interfaces_to_running.empty() &&
+      std::find(pending_stop[i].begin(), pending_stop[i].end(), data.interfaces_to_running.front()) != pending_stop[i].end();
+    if (!pending_start[i].empty() && !data.interfaces_to_running.empty() && !stopping)
+      return hardware_interface::return_type::ERROR;
+    if (grouped_ && !pending_start[i].empty()) {
+      if (!data.driver || !data.session.prepared->load() ||
+          safety_->group(data.session.group).state != robot_safety::Domain::State::Armed)
+        return hardware_interface::return_type::ERROR;
     }
   }
 
   if (safety_) safety_epoch_ = safety_->epoch();
-  // perform switching
-  for (auto & data : robot_motor_data_)
+  // Phase 2: execute validated switches and roll back already-started axes on failure.
+  std::vector<std::size_t> started_indices;
+  for (std::size_t i = 0; i < n; ++i)
   {
-    if (data.interfaces_to_start.empty() && data.interfaces_to_stop.empty()) continue;
+    auto & data = robot_motor_data_[i];
+    if (pending_start[i].empty() && pending_stop[i].empty()) continue;
+    data.interfaces_to_start = std::move(pending_start[i]);
+    data.interfaces_to_stop = std::move(pending_stop[i]);
     const bool starting = !data.interfaces_to_start.empty();
     if (grouped_ && !starting) { data.session.permission_lost=true;data.session.prepared->store(false); }
     if (grouped_ && starting) {
-      if (!data.session.prepared->load() || safety_->group(data.session.group).state != robot_safety::Domain::State::Armed)
-        return hardware_interface::return_type::ERROR;
       data.session.epoch = safety_->epoch(data.session.group); data.session.permission_lost = false;
     }
     const bool switched = data.perform_switch();
     if (data.stop_failed) RCLCPP_ERROR(robot_system_logger, "Device stop unconfirmed for '%s'; local resources released", data.joint_name.c_str());
     if (!switched)
     {
+      for (std::size_t idx : started_indices) {
+        auto & started = robot_motor_data_[idx];
+        started.clear_commands();
+        started.interfaces_to_running.clear();
+        started.session.permission_lost = true;
+        started.session.prepared->store(false);
+        if (started.driver) started.driver->halt_motor();
+      }
       if (grouped_) {
         robot_safety::commandFault(safety_, data.joint_name, data.session.group, "CANopen mode switch failed");
         stopGroup(data.session.group); return hardware_interface::return_type::ERROR;
@@ -479,6 +496,7 @@ hardware_interface::return_type RobotSystem::perform_command_mode_switch(
       }
       return hardware_interface::return_type::ERROR;
     }
+    if (starting) started_indices.push_back(i);
   }
   return hardware_interface::return_type::OK;
 }
@@ -530,6 +548,7 @@ void RobotSystem::clean()
   configured_ok_ = false;
   hardware_active_ = false;
   backend_services_.reset();
+  stopStopWorker();
   if (safety_) {
     if (grouped_) for (auto & axis : robot_motor_data_) {
       axis.session.prepared->store(false); safety_->unprepareAxis(axis.joint_name, "component inactive");
@@ -603,12 +622,57 @@ void RobotSystem::prepareGroup(const std::string & group) {
     data.session.prepared->store(true);
   }
 }
+void RobotSystem::startStopWorker() {
+  std::lock_guard<std::mutex> lock(stop_mutex_);
+  if (stop_worker_running_) return;
+  stop_worker_stopping_ = false;
+  stop_worker_running_ = true;
+  stop_thread_ = std::thread([this] {
+    while (true) {
+      std::pair<std::string, std::shared_ptr<ros2_canopen::Cia402Driver>> task;
+      {
+        std::unique_lock<std::mutex> lock(stop_mutex_);
+        stop_cv_.wait(lock, [this] { return stop_worker_stopping_ || !stop_queue_.empty(); });
+        if (stop_worker_stopping_ && stop_queue_.empty()) break;
+        task = std::move(stop_queue_.front());
+        stop_queue_.pop_front();
+      }
+      if (task.second && !task.second->halt_motor())
+        RCLCPP_ERROR(robot_system_logger, "Stop unconfirmed for '%s'", task.first.c_str());
+    }
+  });
+}
+void RobotSystem::stopStopWorker() {
+  {
+    std::lock_guard<std::mutex> lock(stop_mutex_);
+    if (!stop_worker_running_) return;
+    stop_worker_stopping_ = true;
+  }
+  stop_cv_.notify_all();
+  if (stop_thread_.joinable()) stop_thread_.join();
+  std::lock_guard<std::mutex> lock(stop_mutex_);
+  stop_worker_running_ = false;
+  stop_queue_.clear();
+}
 void RobotSystem::stopGroup(const std::string & group) {
+  std::vector<std::pair<std::string, std::shared_ptr<ros2_canopen::Cia402Driver>>> drivers;
   for (auto & data : robot_motor_data_) if (data.session.group == group) {
     data.clear_commands(); data.interfaces_to_running.clear(); data.interfaces_to_start.clear(); data.interfaces_to_stop.clear();
     data.session.permission_lost = true; data.session.prepared->store(false);
-    if (data.driver && !data.driver->halt_motor())
-      RCLCPP_ERROR(robot_system_logger, "Stop unconfirmed for '%s'", data.joint_name.c_str());
+    if (data.driver) drivers.emplace_back(data.joint_name, data.driver);
+  }
+  if (drivers.empty()) return;
+  {
+    std::lock_guard<std::mutex> lock(stop_mutex_);
+    if (stop_worker_running_ && !stop_worker_stopping_) {
+      for (auto & entry : drivers) stop_queue_.push_back(std::move(entry));
+      stop_cv_.notify_one();
+      return;
+    }
+  }
+  for (const auto & entry : drivers) {
+    if (!entry.second->halt_motor())
+      RCLCPP_ERROR(robot_system_logger, "Stop unconfirmed for '%s'", entry.first.c_str());
   }
 }
 #include "pluginlib/class_list_macros.hpp"

@@ -16,6 +16,10 @@
 #ifndef CANOPEN_ROS2_CONTROL__ROBOT_SYSTEM_HPP_
 #define CANOPEN_ROS2_CONTROL__ROBOT_SYSTEM_HPP_
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include "canopen_402_driver/cia402_driver.hpp"
 #include "canopen_core/configuration_manager.hpp"
 #include "canopen_core/device_container.hpp"
@@ -175,6 +179,14 @@ protected:
   void initializeGroup(const std::string & group);
   void prepareGroup(const std::string & group);
   void stopGroup(const std::string & group);
+  void startStopWorker();
+  void stopStopWorker();
+  std::mutex stop_mutex_;
+  std::condition_variable stop_cv_;
+  std::deque<std::pair<std::string, std::shared_ptr<ros2_canopen::Cia402Driver>>> stop_queue_;
+  bool stop_worker_running_ = false;
+  bool stop_worker_stopping_ = false;
+  std::thread stop_thread_;
   bool configured_ok_ = false;
   std::atomic<bool> hardware_active_{false};
   std::string configure_error_;

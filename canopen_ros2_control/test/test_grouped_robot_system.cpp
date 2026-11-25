@@ -97,3 +97,15 @@ TEST_F(GroupedRobotSystem, FlipperModeSwitchLeavesLiveArmEpochAndTargetsIntact) 
  ASSERT_TRUE(d->arm("flippers"));ASSERT_EQ(system.perform_command_mode_switch(start,{}),R::OK);
  EXPECT_EQ(d->epoch("arm"),arm);EXPECT_EQ(system.axes()[0].target_position,command);EXPECT_TRUE(d->permits("arm",arm));
 }
+TEST_F(GroupedRobotSystem, FailedModeSwitchIsAtomicAcrossGroupAxes) {
+ d->invalidate("arm");
+ ASSERT_EQ(system.perform_command_mode_switch({}, {"shoulder_yaw_joint/position","shoulder_pitch_joint/position"}), R::OK);
+ system.axes()[0].session.prepared->store(true);
+ system.axes()[1].session.prepared->store(false);
+ ASSERT_TRUE(d->arm("arm"));
+ const int before_halts = driver(0).halts;
+ EXPECT_EQ(system.perform_command_mode_switch({"shoulder_yaw_joint/position","shoulder_pitch_joint/position"}, {}), R::ERROR);
+ EXPECT_TRUE(system.axes()[0].interfaces_to_running.empty());
+ EXPECT_TRUE(system.axes()[1].interfaces_to_running.empty());
+ EXPECT_EQ(driver(0).halts, before_halts);
+}
