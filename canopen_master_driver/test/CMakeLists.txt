@@ -1,3 +1,8 @@
+ament_add_gtest(test_dcf_paths test_dcf_paths.cpp)
+ament_target_dependencies(test_dcf_paths lely_core_libraries)
+target_compile_features(test_dcf_paths PRIVATE cxx_std_17)
+target_include_directories(test_dcf_paths PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+
 ament_add_gtest(test_node_canopen_basic_driver
   test_node_canopen_basic_master.cpp
 )

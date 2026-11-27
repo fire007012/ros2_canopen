@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include "canopen_core/exchange.hpp"
+#include "canopen_master_driver/dcf_paths.hpp"
 
 using namespace std::literals::chrono_literals;
 namespace ros2_canopen
@@ -64,7 +65,7 @@ public:
   LelyMasterBridge(
     ev_exec_t * exec, lely::io::TimerBase & timer, lely::io::CanChannelBase & chan,
     const std::string & dcf_txt, const std::string & dcf_bin = "", uint8_t id = (uint8_t)255U)
-  : lely::canopen::AsyncMaster(exec, timer, chan, dcf_txt, dcf_bin, id), node_id(id)
+  : lely::canopen::AsyncMaster(exec, timer, chan, load_master_dcf(dcf_txt, dcf_bin), id), node_id(id)
   {
   }
 
